@@ -4,6 +4,7 @@
 
 - fixed: Do not create rolling-database list entries on `syncOnly` processes, so a sync-only process can no longer register a period database it will not physically create.
 - fixed: `syncedDocument.sync` and the rolling-database list read recover after a failed call. Previously one failure, such as CouchDB refusing connections while it restarts, made every later call reject with the same error without contacting the database, until the process restarted.
+- fixed: Do not fail `setupDatabase` when replication delivers a document between setup's read and its write. After a write conflict, setup reads the document again and writes again only if it still needs to, up to 5 attempts in all.
 
 ## 0.2.24 (2026-03-18)
 
