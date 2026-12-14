@@ -107,6 +107,41 @@ describe('syncedDocument', function () {
     expect(changes).to.have.length(0)
   })
 
+  it('loads the document on a later sync after a failed sync', async function () {
+    const store = {
+      config: { _rev: '1-existing', name: 'prod', count: 42 }
+    }
+    const db = makeMockDb(store)
+    let couchUp = false
+    let getCalls = 0
+    const flakyDb = {
+      ...db,
+      get: async (id: string) => {
+        ++getCalls
+        if (!couchUp) {
+          throw new Error(
+            'error happened in your connection. Reason: connect ECONNREFUSED 127.0.0.1:5984'
+          )
+        }
+        return await db.get(id)
+      }
+    } as any
+    const doc = syncedDocument('config', asConfig)
+
+    // The first sync runs while CouchDB is still starting:
+    const error = await doc.sync(flakyDb).catch((error: unknown) => error)
+    expect(String(error)).contains('ECONNREFUSED')
+    expect(doc.rev).equals(undefined)
+
+    // Once CouchDB is up, the next sync must reach it and load the document:
+    couchUp = true
+    await doc.sync(flakyDb)
+
+    expect(getCalls).equals(2)
+    expect(doc.doc).deep.equals({ name: 'prod', count: 42 })
+    expect(doc.rev).equals('1-existing')
+  })
+
   describe('cleanFailStrategy = "reset" (default)', function () {
     it('resets to fallback when document fails cleaner', async function () {
       const store = {
