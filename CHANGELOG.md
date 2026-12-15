@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.25 (2026-12-14)
+
 - fixed: Do not create rolling-database list entries on `syncOnly` processes, so a sync-only process can no longer register a period database it will not physically create.
 - fixed: `syncedDocument.sync` and the rolling-database list read recover after a failed call. Previously one failure, such as CouchDB refusing connections while it restarts, made every later call reject with the same error without contacting the database, until the process restarted.
 
