@@ -4,7 +4,18 @@ import { describe, it } from 'mocha'
 import { ServerScope } from 'nano'
 
 import { CouchPool } from '../../src/couchdb/couch-pool'
-import { setupDatabase } from '../../src/couchdb/setup-database'
+import {
+  asReplicatorSetupDocument,
+  ReplicatorSetupDocument
+} from '../../src/couchdb/replicator-setup-document'
+import {
+  setupDatabase,
+  SetupDatabaseOptions
+} from '../../src/couchdb/setup-database'
+import {
+  SyncedDocument,
+  syncedDocument
+} from '../../src/couchdb/synced-document'
 
 interface FakeDoc {
   _id: string
@@ -112,6 +123,79 @@ async function getError(promise: Promise<unknown>): Promise<unknown> {
     },
     (error: unknown) => error
   )
+}
+
+/**
+ * Lets all the work the fake clusters have queued finish.
+ */
+async function flush(): Promise<void> {
+  await new Promise(resolve => setTimeout(resolve, 0))
+}
+
+interface HeldWrite {
+  release: () => void
+  fail: (error: Error) => void
+}
+
+/**
+ * Makes the cluster's next write wait until the test decides its fate.
+ */
+function holdNextWrite(cluster: FakeCluster): HeldWrite {
+  const out: HeldWrite = { release: () => {}, fail: () => {} }
+  const held = new Promise<void>((resolve, reject) => {
+    out.release = resolve
+    out.fail = reject
+  })
+  cluster.beforeWrite = async () => {
+    cluster.beforeWrite = undefined
+    await held
+  }
+  return out
+}
+
+/**
+ * Makes clean replicator settings that push to this URL,
+ * or that have no peer if the URL is missing.
+ */
+function makeSettingsDocument(peerUrl?: string): ReplicatorSetupDocument {
+  const url = 'http://default.example.com'
+  return asReplicatorSetupDocument({
+    clusters:
+      peerUrl == null
+        ? { default: { url } }
+        : { default: { url, pushTo: ['peer'] }, peer: { url: peerUrl } }
+  })
+}
+
+interface FakeSettings {
+  replicatorSetup: SyncedDocument<ReplicatorSetupDocument>
+
+  /** Saves the settings `makeSettingsDocument` makes, and syncs them. */
+  edit: (peerUrl?: string) => Promise<void>
+}
+
+/**
+ * Makes a replicator settings document, stored in its own fake cluster.
+ */
+function makeFakeSettings(): FakeSettings {
+  const { docs, server } = makeFakeCluster()
+  const replicatorSetup = syncedDocument(
+    'replicators',
+    asReplicatorSetupDocument
+  )
+  let editCount = 0
+
+  return {
+    replicatorSetup,
+    edit: async peerUrl => {
+      docs.replicators = {
+        _id: 'replicators',
+        _rev: `${++editCount}-edit`,
+        ...makeSettingsDocument(peerUrl)
+      }
+      await replicatorSetup.sync(server.use('settings'))
+    }
+  }
 }
 
 describe('setupDatabase', function () {
@@ -289,6 +373,265 @@ describe('setupDatabase', function () {
 
     expect(error).has.property('error', 'forbidden')
     expect(cluster.writes).has.length(1)
+  })
+
+  it('uses the replicator settings from the setup info', async function () {
+    const cluster = makeFakeCluster()
+    const { edit, replicatorSetup } = makeFakeSettings()
+    await edit('http://peer.example.com')
+
+    await setupDatabase(
+      makeFakePool({ default: cluster }),
+      { name: 'example', replicatorSetup },
+      { disableWatching: true, log: () => {} }
+    )
+
+    expect(cluster.docs['example.to.peer'].target).equals(
+      'http://peer.example.com/example'
+    )
+  })
+
+  it('prefers the replicator settings from the options', async function () {
+    const cluster = makeFakeCluster()
+    const infoSettings = makeFakeSettings()
+    await infoSettings.edit('http://info.example.com')
+    const optionSettings = makeFakeSettings()
+    await optionSettings.edit('http://option.example.com')
+
+    await setupDatabase(
+      makeFakePool({ default: cluster }),
+      { name: 'example', replicatorSetup: infoSettings.replicatorSetup },
+      {
+        disableWatching: true,
+        log: () => {},
+        replicatorSetup: optionSettings.replicatorSetup
+      }
+    )
+
+    expect(cluster.docs['example.to.peer'].target).equals(
+      'http://option.example.com/example'
+    )
+  })
+
+  it('runs once when the replicator settings stay the same', async function () {
+    const cluster = makeFakeCluster()
+    const { edit, replicatorSetup } = makeFakeSettings()
+    await edit('http://peer.example.com')
+    let reads = 0
+    cluster.beforeRead = () => {
+      ++reads
+    }
+
+    const cleanup = await setupDatabase(
+      makeFakePool({ default: cluster }),
+      { name: 'example' },
+      { log: () => {}, replicatorSetup }
+    )
+    await flush()
+    cleanup()
+
+    expect(reads).equals(1)
+  })
+
+  it('ignores replicator settings that change after cleanup', async function () {
+    const cluster = makeFakeCluster()
+    const { edit, replicatorSetup } = makeFakeSettings()
+    await edit('http://peer-0.example.com')
+    const cleanup = await setupDatabase(
+      makeFakePool({ default: cluster }),
+      { name: 'example' },
+      { log: () => {}, replicatorSetup }
+    )
+    cleanup()
+
+    await edit('http://peer-1.example.com')
+    await flush()
+
+    expect(cluster.docs['example.to.peer'].target).equals(
+      'http://peer-0.example.com/example'
+    )
+  })
+
+  it('writes nothing for a peer that is removed during the first run', async function () {
+    const cluster = makeFakeCluster()
+    const { edit, replicatorSetup } = makeFakeSettings()
+    await edit('http://peer.example.com')
+
+    // Hold the first run at its read, while the edit arrives:
+    let releaseRead = (): void => {}
+    cluster.beforeRead = async () => {
+      cluster.beforeRead = undefined
+      await new Promise<void>(resolve => {
+        releaseRead = resolve
+      })
+    }
+    const setupPromise = setupDatabase(
+      makeFakePool({ default: cluster }),
+      { name: 'example' },
+      { log: () => {}, replicatorSetup }
+    )
+    await flush()
+    // The run has reached its read:
+    expect(cluster.beforeRead).equals(undefined)
+    await edit()
+    releaseRead()
+    const cleanup = await setupPromise
+    await flush()
+    cleanup()
+
+    expect(cluster.writes).deep.equals([])
+  })
+
+  it('applies replicator settings that change during the first run', async function () {
+    const cluster = makeFakeCluster()
+    const { edit, replicatorSetup } = makeFakeSettings()
+    await edit('http://peer-0.example.com')
+
+    // Hold the first run at its write, while the edit arrives:
+    const heldWrite = holdNextWrite(cluster)
+    const setupPromise = setupDatabase(
+      makeFakePool({ default: cluster }),
+      { name: 'example' },
+      { log: () => {}, replicatorSetup }
+    )
+    await flush()
+    await edit('http://peer-1.example.com')
+    heldWrite.release()
+    const cleanup = await setupPromise
+    await flush()
+    cleanup()
+
+    expect(cluster.docs['example.to.peer'].target).equals(
+      'http://peer-1.example.com/example'
+    )
+  })
+
+  /**
+   * Starts a process that loads its replicator settings
+   * from the same database it sets up, and returns what it writes.
+   */
+  async function startWithStoredSettings(
+    opts: SetupDatabaseOptions
+  ): Promise<FakeCluster['writes']> {
+    const cluster = makeFakeCluster()
+    cluster.docs.replicators = {
+      _id: 'replicators',
+      _rev: '1-stored',
+      ...makeSettingsDocument('http://peer.example.com')
+    }
+    const replicatorSetup = syncedDocument(
+      'replicators',
+      asReplicatorSetupDocument
+    )
+
+    const cleanup = await setupDatabase(
+      makeFakePool({ default: cluster }),
+      { name: 'settings', syncedDocuments: [replicatorSetup] },
+      { log: () => {}, replicatorSetup, ...opts }
+    )
+    await flush()
+    cleanup()
+
+    // Every case needs the settings to load:
+    expect(replicatorSetup.rev).equals('1-stored')
+    return cluster.writes
+  }
+
+  it('applies replicator settings that first load during setup', async function () {
+    const writes = await startWithStoredSettings({})
+    expect(writes.map(doc => doc._id)).deep.equals(['settings.to.peer'])
+  })
+
+  it('writes nothing when syncOnly loads the replicator settings', async function () {
+    const writes = await startWithStoredSettings({ syncOnly: true })
+    expect(writes).deep.equals([])
+  })
+
+  it('does not run again when watching is disabled', async function () {
+    const writes = await startWithStoredSettings({ disableWatching: true })
+    expect(writes).deep.equals([])
+  })
+
+  it('ends with the latest replicator settings after two quick edits', async function () {
+    const cluster = makeFakeCluster()
+    const { edit, replicatorSetup } = makeFakeSettings()
+    await edit('http://peer-0.example.com')
+    const cleanup = await setupDatabase(
+      makeFakePool({ default: cluster }),
+      { name: 'example' },
+      { log: () => {}, replicatorSetup }
+    )
+
+    // Hold the first run at its write, while the second edit arrives:
+    const heldWrite = holdNextWrite(cluster)
+    await edit('http://peer-1.example.com')
+    await flush()
+    await edit('http://peer-2.example.com')
+    await flush()
+    heldWrite.release()
+    await flush()
+    cleanup()
+
+    expect(cluster.docs['example.to.peer'].target).equals(
+      'http://peer-2.example.com/example'
+    )
+  })
+
+  it('reports a failed rerun and still applies the next settings', async function () {
+    const cluster = makeFakeCluster()
+    const { edit, replicatorSetup } = makeFakeSettings()
+    await edit('http://peer-0.example.com')
+    const errors: unknown[] = []
+    const cleanup = await setupDatabase(
+      makeFakePool({ default: cluster }),
+      { name: 'example' },
+      {
+        log: () => {},
+        onError: error => errors.push(error),
+        replicatorSetup
+      }
+    )
+
+    // Fail the first run's write, after the second edit arrives:
+    const heldWrite = holdNextWrite(cluster)
+    await edit('http://peer-1.example.com')
+    await flush()
+    await edit('http://peer-2.example.com')
+    await flush()
+    heldWrite.fail(couchError(403, 'forbidden', 'Only admins may write here.'))
+    await flush()
+    cleanup()
+
+    expect(errors).has.length(1)
+    expect(errors[0]).has.property('error', 'forbidden')
+    expect(cluster.docs['example.to.peer'].target).equals(
+      'http://peer-2.example.com/example'
+    )
+  })
+
+  it('applies the next settings while an earlier read has no answer', async function () {
+    const cluster = makeFakeCluster()
+    const { edit, replicatorSetup } = makeFakeSettings()
+    await edit('http://peer-0.example.com')
+    const cleanup = await setupDatabase(
+      makeFakePool({ default: cluster }),
+      { name: 'example' },
+      { log: () => {}, replicatorSetup }
+    )
+
+    cluster.beforeRead = async () => {
+      cluster.beforeRead = undefined
+      await new Promise(() => {})
+    }
+    await edit('http://peer-1.example.com')
+    await flush()
+    await edit('http://peer-2.example.com')
+    await flush()
+    cleanup()
+
+    expect(cluster.docs['example.to.peer'].target).equals(
+      'http://peer-2.example.com/example'
+    )
   })
 
   it('only logs in a dry run', async function () {
