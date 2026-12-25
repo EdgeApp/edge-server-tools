@@ -5,6 +5,7 @@
 - fixed: Apply replicator settings that change during the first setup run, unless `disableWatching` is set.
 - fixed: Retried replication document writes use the latest replicator settings.
 - fixed: Retry setup document writes that conflict with replication or another process, up to 5 attempts in all.
+- fixed: `syncedDocument.sync` no longer fails when another process writes the same document at the same time.
 
 ## 0.2.25 (2026-12-14)
 
