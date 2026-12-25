@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- fixed: Retry setup document writes that conflict with replication or another process, up to 5 attempts in all.
+
 ## 0.2.25 (2026-12-14)
 
 - fixed: Do not create rolling-database list entries on `syncOnly` processes, so a sync-only process can no longer register a period database it will not physically create.

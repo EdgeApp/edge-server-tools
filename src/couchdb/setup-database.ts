@@ -11,6 +11,7 @@ import {
   makeReplicatorDocuments,
   ReplicatorSetupDocument
 } from './replicator-setup-document'
+import { retryOnConflict } from './retry-on-conflict'
 import { SyncedDocument } from './synced-document'
 import { watchDatabase, WatchDatabaseOptions } from './watch-database'
 
@@ -220,34 +221,38 @@ async function doSetup(
 
   // Update documents:
   for (const id of Object.keys(documents)) {
-    const { _id, _rev, ...rest } = await db.get(id).catch(error => {
-      if (asMaybeNotFoundError(error) == null) throw error
-      return { _id: id, _rev: undefined }
-    })
+    await retryOnConflict(async () => {
+      const { _id, _rev, ...rest } = await db.get(id).catch(error => {
+        if (asMaybeNotFoundError(error) == null) throw error
+        return { _id: id, _rev: undefined }
+      })
 
-    if (!matchJson(documents[id], rest)) {
-      log(
-        `${prefix}Writing document "${id}" in database "${name}" on cluster "${clusterName}".`
-      )
-      if (dryRun) continue
-      await db.insert({ _id, _rev, ...documents[id] })
-    }
+      if (!matchJson(documents[id], rest)) {
+        log(
+          `${prefix}Writing document "${id}" in database "${name}" on cluster "${clusterName}".`
+        )
+        if (dryRun) return
+        await db.insert({ _id, _rev, ...documents[id] })
+      }
+    })
   }
 
   // Create template documents:
   for (const id of Object.keys(templates)) {
-    const { _id, _rev } = await db.get(id).catch(error => {
-      if (asMaybeNotFoundError(error) == null) throw error
-      return { _id: id, _rev: undefined }
-    })
+    await retryOnConflict(async () => {
+      const { _id, _rev } = await db.get(id).catch(error => {
+        if (asMaybeNotFoundError(error) == null) throw error
+        return { _id: id, _rev: undefined }
+      })
 
-    if (_rev == null) {
-      log(
-        `${prefix}Writing document "${id}" in database "${name}" on cluster "${clusterName}".`
-      )
-      if (dryRun) continue
-      await db.insert({ _id, ...templates[id] })
-    }
+      if (_rev == null) {
+        log(
+          `${prefix}Writing document "${id}" in database "${name}" on cluster "${clusterName}".`
+        )
+        if (dryRun) return
+        await db.insert({ _id, ...templates[id] })
+      }
+    })
   }
 }
 
