@@ -11,6 +11,7 @@ import {
   makeReplicatorDocuments,
   ReplicatorSetupDocument
 } from './replicator-setup-document'
+import { retryOnConflict } from './retry-on-conflict'
 import { SyncedDocument } from './synced-document'
 import { watchDatabase, WatchDatabaseOptions } from './watch-database'
 
@@ -117,6 +118,7 @@ export async function setupDatabase(
       : poolOrConnection
 
   // Run the setup once to ensure the database exists:
+  const startRev = replicatorSetup?.rev
   if (!syncOnly) await doSetups(pool, setupInfo, opts)
   const connection =
     watchCluster == null ? pool.default : pool.connect(watchCluster)
@@ -143,11 +145,13 @@ export async function setupDatabase(
 
   // Watch the replicator document:
   if (replicatorSetup != null && !disableWatching) {
-    cleanups.push(
-      replicatorSetup.onChange(() => {
-        doSetups(pool, setupInfo, opts).catch(onError)
-      })
-    )
+    const rerunSetups = (): void => {
+      doSetups(pool, setupInfo, opts).catch(onError)
+    }
+    cleanups.push(replicatorSetup.onChange(rerunSetups))
+
+    // The settings might have changed before we subscribed:
+    if (!syncOnly && replicatorSetup.rev !== startRev) rerunSetups()
   }
 
   return () => cleanups.forEach(cleanup => cleanup())
@@ -180,16 +184,21 @@ async function doSetups(
 /**
  * Performs the actual work of database setup.
  * This is a one-shot process, and doesn't subscribe to anything.
+ *
+ * Each write calls `getDocuments` again after its read,
+ * so documents that change while this runs use their latest contents.
  */
 async function doSetup(
   pool: CouchPool,
   clusterName: string,
   setupInfo: DatabaseSetup,
-  opts: SetupDatabaseOptions
+  opts: SetupDatabaseOptions,
+  getDocuments = () => setupInfo.documents ?? {}
 ): Promise<void> {
-  const { documents = {}, name, options, templates = {} } = setupInfo
+  const { name, options, templates = {} } = setupInfo
   const { dryRun = false, log = console.log } = opts
   const prefix = dryRun ? 'dry-run: ' : ''
+  const documents = getDocuments()
 
   const connection = pool.maybeConnect(clusterName)
   if (connection == null) return
@@ -220,34 +229,39 @@ async function doSetup(
 
   // Update documents:
   for (const id of Object.keys(documents)) {
-    const { _id, _rev, ...rest } = await db.get(id).catch(error => {
-      if (asMaybeNotFoundError(error) == null) throw error
-      return { _id: id, _rev: undefined }
-    })
+    await retryOnConflict(async () => {
+      const { _id, _rev, ...rest } = await db.get(id).catch(error => {
+        if (asMaybeNotFoundError(error) == null) throw error
+        return { _id: id, _rev: undefined }
+      })
 
-    if (!matchJson(documents[id], rest)) {
-      log(
-        `${prefix}Writing document "${id}" in database "${name}" on cluster "${clusterName}".`
-      )
-      if (dryRun) continue
-      await db.insert({ _id, _rev, ...documents[id] })
-    }
+      const document: object | undefined = getDocuments()[id]
+      if (document != null && !matchJson(document, rest)) {
+        log(
+          `${prefix}Writing document "${id}" in database "${name}" on cluster "${clusterName}".`
+        )
+        if (dryRun) return
+        await db.insert({ _id, _rev, ...document })
+      }
+    })
   }
 
   // Create template documents:
   for (const id of Object.keys(templates)) {
-    const { _id, _rev } = await db.get(id).catch(error => {
-      if (asMaybeNotFoundError(error) == null) throw error
-      return { _id: id, _rev: undefined }
-    })
+    await retryOnConflict(async () => {
+      const { _id, _rev } = await db.get(id).catch(error => {
+        if (asMaybeNotFoundError(error) == null) throw error
+        return { _id: id, _rev: undefined }
+      })
 
-    if (_rev == null) {
-      log(
-        `${prefix}Writing document "${id}" in database "${name}" on cluster "${clusterName}".`
-      )
-      if (dryRun) continue
-      await db.insert({ _id, ...templates[id] })
-    }
+      if (_rev == null) {
+        log(
+          `${prefix}Writing document "${id}" in database "${name}" on cluster "${clusterName}".`
+        )
+        if (dryRun) return
+        await db.insert({ _id, ...templates[id] })
+      }
+    })
   }
 }
 
@@ -257,11 +271,6 @@ async function doReplication(
   setupInfo: DatabaseSetup,
   opts: SetupDatabaseOptions
 ): Promise<void> {
-  const replicatorSetup = mergeReplicatorCredentials(
-    pool,
-    opts.replicatorSetup?.doc ?? setupInfo.replicatorSetup?.doc
-  )
-
   const connection = pool.maybeConnect(clusterName)
   if (connection == null) return
 
@@ -274,14 +283,18 @@ async function doReplication(
     // CouchPool, which is deprecated:
     (await connection.session()).userCtx.name
 
-  // Set up replication:
-  const documents = makeReplicatorDocuments(
-    replicatorSetup,
-    clusterName,
-    currentUsername,
-    setupInfo
-  )
-  await doSetup(pool, clusterName, { name: '_replicator', documents }, opts)
+  // Set up replication, using the latest replicator settings for each write:
+  const getDocuments = (): { [id: string]: object } =>
+    makeReplicatorDocuments(
+      mergeReplicatorCredentials(
+        pool,
+        opts.replicatorSetup?.doc ?? setupInfo.replicatorSetup?.doc
+      ),
+      clusterName,
+      currentUsername,
+      setupInfo
+    )
+  await doSetup(pool, clusterName, { name: '_replicator' }, opts, getDocuments)
 }
 
 /**
